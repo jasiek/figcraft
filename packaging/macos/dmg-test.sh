@@ -30,8 +30,8 @@ verify_image() {
     set -euo pipefail
     . "$1/../env.sh"
     . "$1/dmg.sh"
-    verify_dmg_app "$2" 0
-  ' _ "$HERE" "$1"
+    verify_dmg_app "$2" 0 "$3"
+  ' _ "$HERE" "$1" "${2:-}"
 }
 assert_detached() {
   if [[ -n "$(find "$TEST_WORK/checks" -mindepth 1 -print -quit)" ]]; then
@@ -110,4 +110,50 @@ if [[ "$HAS_CLI" = 1 ]]; then
   assert_detached
 fi
 
-echo 'DMG round trip: signed app and installation copy pass; FinderInfo in image/copy, missing app, symlink and missing CLI rejected; mounts cleaned up'
+# Exact single-arch verification: thin host-arch binaries pass for the matching --arch,
+# fail for the wrong --arch or universal, and 1-slice fat wrappers are rejected.
+case "$(uname -m)" in
+  arm64)  HOST_ARCH_ARG=aarch64; OTHER_ARCH_ARG=x86_64 ;;
+  x86_64) HOST_ARCH_ARG=x86_64;  OTHER_ARCH_ARG=aarch64 ;;
+  *) echo "error: unexpected macOS host arch $(uname -m)" >&2; exit 1 ;;
+esac
+mkdir -p "$TEST_WORK/thin_stage"
+ditto "$APP" "$TEST_WORK/thin_stage/FigCraft.app"
+printf 'int main(void) { return 0; }\n' | cc -x c -o "$TEST_WORK/thin_stage/FigCraft.app/Contents/MacOS/FigCraft" -
+codesign --force --sign - --timestamp=none "$TEST_WORK/thin_stage/FigCraft.app/Contents/MacOS/FigCraft"
+codesign --force --sign - --timestamp=none "$TEST_WORK/thin_stage/FigCraft.app"
+create_dmg "$TEST_WORK/thin_stage" "$TEST_WORK/thin.dmg"
+verify_image "$TEST_WORK/thin.dmg" "$HOST_ARCH_ARG"
+assert_detached
+
+if verify_image "$TEST_WORK/thin.dmg" "$OTHER_ARCH_ARG" >"$TEST_WORK/wrong-arch.log" 2>&1; then
+  echo "error: verifier accepted a $HOST_ARCH_ARG DMG when verifying $OTHER_ARCH_ARG" >&2
+  exit 1
+fi
+grep -q 'architectures mismatch' "$TEST_WORK/wrong-arch.log"
+assert_detached
+
+if verify_image "$TEST_WORK/thin.dmg" universal >"$TEST_WORK/not-universal.log" 2>&1; then
+  echo "error: verifier accepted a thin $HOST_ARCH_ARG DMG when verifying universal" >&2
+  exit 1
+fi
+grep -q 'architectures mismatch' "$TEST_WORK/not-universal.log"
+assert_detached
+
+mkdir -p "$TEST_WORK/fat1_stage"
+ditto "$TEST_WORK/thin_stage/FigCraft.app" "$TEST_WORK/fat1_stage/FigCraft.app"
+lipo -create -output "$TEST_WORK/fat1_stage/FigCraft.app/Contents/MacOS/FigCraft.fat" \
+  "$TEST_WORK/fat1_stage/FigCraft.app/Contents/MacOS/FigCraft"
+mv "$TEST_WORK/fat1_stage/FigCraft.app/Contents/MacOS/FigCraft.fat" \
+  "$TEST_WORK/fat1_stage/FigCraft.app/Contents/MacOS/FigCraft"
+codesign --force --sign - --timestamp=none "$TEST_WORK/fat1_stage/FigCraft.app/Contents/MacOS/FigCraft"
+codesign --force --sign - --timestamp=none "$TEST_WORK/fat1_stage/FigCraft.app"
+create_dmg "$TEST_WORK/fat1_stage" "$TEST_WORK/fat1.dmg"
+if verify_image "$TEST_WORK/fat1.dmg" "$HOST_ARCH_ARG" >"$TEST_WORK/fat1.log" 2>&1; then
+  echo "error: verifier accepted a 1-slice fat Mach-O for single-arch $HOST_ARCH_ARG" >&2
+  exit 1
+fi
+grep -q 'must be a thin Mach-O' "$TEST_WORK/fat1.log"
+assert_detached
+
+echo 'DMG round trip: signed app and installation copy pass; FinderInfo in image/copy, missing app, symlink, missing CLI, wrong arch and 1-slice fat binary rejected; mounts cleaned up'

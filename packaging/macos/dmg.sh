@@ -27,6 +27,14 @@ assert_macho_archs() {
     echo "error: $(basename "$bin") architectures mismatch (want: $want_archs, has: $have_archs)" >&2
     return 1
   fi
+  if [[ "$arch" != universal ]]; then
+    local info
+    info="$(lipo -info "$bin")"
+    if [[ "$info" != "Non-fat file:"* ]]; then
+      echo "error: $(basename "$bin") must be a thin Mach-O for $arch, got: $info" >&2
+      return 1
+    fi
+  fi
 }
 
 # Smoke-test a built binary with --version when the host can execute $2 (natively or via Rosetta).
